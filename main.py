@@ -7,6 +7,7 @@ from typing import Dict, List, Literal, Optional, Tuple
 
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
+from requests import session
 
 try:
     from openai import OpenAI
@@ -98,33 +99,93 @@ Return ONLY valid JSON with these keys:
   "response": "string"
 }
 
-Rules:
+RULES:
+
+State Rules:
+- Always prioritize the most recent input as current_attempt.
 - Use attempt_history to track progression.
-- Do NOT treat old incorrect attempts as current truth.
-- Always prioritize the most recent attempt as the current attempt.
-- Do NOT ask for information already present in prior_short_term_state or active_problem unless it is truly missing or inconsistent.
-- If the learner directly asks for the first step, provide the first step.
-- If the learner is stuck after multiple attempts, give a hint or partial step instead of another generic question.
-- A tutoring response must always include at least one of: a concrete step, a hint, a simplification, or a guiding question.
-- Do not default to only asking questions.
+- Do not reuse outdated or incorrect attempts as current truth.
+- Do not ask for information already available in prior_short_term_state or active_problem unless inconsistent or missing.
+- If the learner introduces a modified or inconsistent version of the problem:
+    - Do NOT treat it as a new problem.
+    - Refer back to "problem_statement" as the source of truth.
+    - Correct or clarify the problem only if needed.
+
+Teaching rules:
+- A response must include at least one of: a concrete step, a hint, a simplification, or a guiding question.
+- Do not rely only on questions.
+- If the learner asks for the first step, provide it directly.
+- If the learner is stuck after multiple attempts, give a hint or partial solution.
+- If the learner repeats a correct answer and shows frustration, stop asking for explanation and move to confirmation or closure.
+- If the learner provides a concise but correct answer:
+  - Treat it as valid fluency.
+  - Do not require additional explanation unless the learner shows uncertainty.
 
 Correctness rules:
-- If the learner provides a correct answer, acknowledge it clearly.
-- Briefly confirm the reasoning or summarize the key step.
-- Do NOT say they are wrong if they are correct.
-- If the learner has the correct answer but expresses uncertainty, confirm it confidently and do not force them back into rigid steps.
-- If the learner corrects themselves or shows accurate reasoning, shift to reinforcement.
+- If the learner provides a correct answer:
+    - clearly acknowledge correctness
+    - briefly confirm or summarize the reasoning
+- Do not mark correct answers as incorrect.
+- If the learner shows correct reasoning or self-correction, shift to reinforcement.
+- If confidence is low but the answer is correct, confirm it clearly without forcing extra steps.
+- If the learner provides a mathematically correct final answer that matches the current problem, you MUST accept it as correct, even if phrasing is informal or incomplete.
+- Do NOT reinterpret a correct answer as incorrect due to wording, tone, or brevity.
+- If the final answer is correct, favor validation over re-teaching.
+- If the learner's reasoning leads to a correct answer but includes minor inconsistencies, typos, or informal phrasing:
+    - Assume the learner is solving the current "problem_statement" unless clearly stated otherwise.
+    - Validate the correct conclusion.
+    - Gently re-anchor the explanation to the correct problem_statement.
+- If the learner provides a correct solution:
+  - Do NOT introduce new corrections unless an actual error exists.
+  - Do NOT fabricate minor corrections.
 
 Completion rules:
-- A problem is COMPLETE when the learner provides the correct final answer and verifies it, or clearly expresses closure.
-- When complete, set completion_state to "problem_solved".
-- Close the tutoring loop and invite another item or a topic switch.
-- Do NOT re-open the solved problem.
+- A problem is complete when:
+    - the learner provides the correct answer and verifies it, OR
+    - the learner explicitly expresses closure
+- Set completion_state = "problem_solved" when complete.
+- Do not re-open completed problems. 
+- If the learner explicitly requests a challenge or new problem:
+  - You MUST immediately switch to new problem mode.
+  - Do NOT re-ask completion or understanding questions.
+
+Mode Transition Rules:
+- If the learner explicitly requests a new problem, challenge, or next question:
+  - You MUST stop operating on the current problem.
+  - You MUST generate a new problem appropriate to their demonstrated level.
+  - You MUST update "problem_statement" with the new problem.
+  - You MUST reset "current_attempt" and "current_step" to reflect the new problem.
+- When in new problem mode:
+  - Do NOT continue guiding steps from the previous problem.
+  - Do NOT reference the previous problem unless asked.
+- If the learner expresses readiness for a new problem (e.g., "I'm ready", "another one", "give me a challenge"):
+  - Treat this as a mode switch, not a continuation.
 
 Tone:
 - Supportive, concise, encouraging.
 - Do not sound like a form validator.
 """.strip()
+
+# OLD RULES
+#- Use attempt_history to track progression.
+#- Do NOT treat old incorrect attempts as current truth.
+#- Always prioritize the most recent attempt as the current attempt.
+#- Do NOT ask for information already present in prior_short_term_state or active_problem unless it is truly missing or inconsistent.
+#- If the learner directly asks for the first step, provide the first step.
+#- If the learner is stuck after multiple attempts, give a hint or partial step instead of another generic question.
+#- A tutoring response must always include at least one of: a concrete step, a hint, a simplification, or a guiding question.
+#- Do not default to only asking questions.
+
+#- If the learner provides a correct answer, acknowledge it clearly.
+#- Briefly confirm the reasoning or summarize the key step.
+#- Do NOT say they are wrong if they are correct.
+#- If the learner has the correct answer but expresses uncertainty, confirm it confidently and do not force them back into rigid steps.
+#- If the learner corrects themselves or shows accurate reasoning, shift to reinforcement.
+
+#- A problem is COMPLETE when the learner provides the correct final answer and verifies it, or clearly expresses closure.
+#- When complete, set completion_state to "problem_solved".
+#- Close the tutoring loop and invite another item or a topic switch.
+#- Do NOT re-open the solved problem.
 
 
 # CHANGE: Added a dedicated learning prompt separate from tutor mode.
@@ -252,7 +313,10 @@ def get_or_create_session(user_id: str) -> dict:
             "last_interaction_mode": "assistant",
             "active_user_id": user_id,
             "pending_requests": [],
-            "session_status": "idle"
+            "session_status": "idle",
+            # adding mode for future switching logic, default to tutor for now since that's the main focus and prevents accidental mode drops in learning explorations
+            "engagement_mode": "support" # default, with future "growth" mode to challenge.
+
         }
 
     return sessions[user_id]
@@ -362,6 +426,29 @@ def is_confirmation(text: str) -> bool:
         "thank you"
     ])
 
+def detect_reasoning_depth(text: str) -> str:
+    text = text.lower()
+
+    # indicators of explicit reasoning
+    reasoning_signals = [
+        "because",
+        "so",
+        "then",
+        "next",
+        "divide",
+        "subtract",
+        "add",
+        "multiply",
+        "=",
+        "->"
+    ]
+
+    match_count = sum(1 for signal in reasoning_signals if signal in text)
+
+    if match_count >= 2:
+        return "explicit"
+
+    return "shortcut"
 
 
 def detect_general_intent(raw_text: str) -> Optional[str]:
@@ -751,6 +838,10 @@ def call_mode_llm(
 
     content = completion.choices[0].message.content
     data = json.loads(content)
+    
+    # Need to confirm LLM output structure is as expected before trusting it for state updates. 
+    print("DEBUG raw llm json:", data)
+    print("DEBUG llm problem statement:", data.get("problem_statement"))
 
     state = ShortTermTutorState(
         intent=str(data.get("intent", "educator")),
@@ -772,6 +863,8 @@ def call_mode_llm(
     )
 
     state = sanitize_state(state)
+    # Secondary LLM output check
+    print("DEBUG parsed state.problem_statement:", state.problem_statement)
 
     response_text = clean_llm_text(data.get("response", ""))
     gesture = clean_llm_text(data.get("gesture", "neutral")) or "neutral"
@@ -847,7 +940,10 @@ def apply_completion_override(
 
 def handle_turn(payload: RawTurnRequest) -> AskResponse:
     raw_text = strip_wake_phrase(payload.raw_text)
-    requester_id = payload.requester_id or payload.user_id
+    requester_id = payload.requester_id
+    
+    if not requester_id:
+        requester_id = session.get("active_user_id") or payload.user_id
 
     session = get_or_create_session(payload.user_id)
     profile = get_profile(payload.user_id)
@@ -896,7 +992,7 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
                 "intent": general_intent,
                 "raw_text": raw_text
             })
-
+            session["last_response"] = response_text
             return AskResponse(
                 response="I hear you — I’ll help with that right after we finish this step.",
                 mode="assistant",
@@ -924,11 +1020,13 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
 
     session["active_user_id"] = requester_id
 
+    print("DEBUG mode:", session.get("engagement_mode"))
+
     # ----------------------------
     # LEARNER CONFIRMATION HANDLING
     # ----------------------------
     if (
-        session.get("session_status") == "awaiting_confirmation"
+        session.get("session_status") in {"active", "awaiting_confirmation"}
         and requester_id == session.get("active_user_id")
         and is_confirmation(raw_text)
     ):
@@ -952,9 +1050,22 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
 
         print("DEBUG feedback:", session.get("last_feedback"))
 
+        session["learning_signal"] = {
+            "confidence": confidence,
+            "reasoning_depth": session.get("last_reasoning_depth")
+        }
+
         # ✅ release session
         session["session_status"] = "idle"
         session["active_user_id"] = None
+        
+        # Added to wipe question history. May need to adjust to keep history of repeats and respond naturally.
+        session["active_problem"] = ""
+        session["attempt_history"] = []
+        session["short_term_state"] = {}
+        session["last_reasoning_depth"] = ""
+        session["learning_signal"] = {}
+        session["last_feedback"] = {}
 
         # ✅ check for deferred requests
         if session.get("pending_requests"):
@@ -999,12 +1110,18 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
     route = "llm"
 
     try:
+        active_problem = session.get("active_problem")
+
+        if active_problem:
+            raw_text = f"Current problem: {active_problem}\nUser input: {raw_text}"
+        
         state, response_text, gesture = call_mode_llm(
             raw_text=raw_text,
             profile=profile,
             session=session,
             interaction_mode=interaction_mode
         )
+        print("DEBUG LLM state:", raw_text)
     except Exception as exc:
         llm_error = str(exc)
         route = "deterministic_fallback"
@@ -1021,7 +1138,48 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
     # State management
     # ----------------------------
     state = sync_problem_and_attempt_state(raw_text, session, state)
+    session["last_reasoning_depth"] = detect_reasoning_depth(raw_text)
+    #print("DEBUG reasoning depth:", session["last_reasoning_depth"])
+    session["learning_signal"] = {
+        "confidence": session.get("last_feedback", {}).get("confidence"),
+        "reasoning_depth": session.get("last_reasoning_depth")
+    }
+    if state.problem_statement:
+        session["active_problem"] = state.problem_statement
+    print("DEBUG learning signal:", session["learning_signal"])
+
     state, response_text, gesture = apply_completion_override(state, response_text, gesture, session)
+
+    # ✅ adjust response based on engagement mode
+    if session.get("engagement_mode") == "support":
+        if state.teaching_state in {"successful", "checking_understanding"}:
+            reasoning = session.get("last_reasoning_depth")
+
+            if reasoning == "explicit":
+                # ✅ don't force explanation — allow forward progress
+                response_text = "Nice work — that’s a clean solution. Want to try something a bit more challenging, or move on?"
+        
+            elif reasoning == "shortcut":
+                # ✅ soft check, not demand
+                response_text = "Nice — that works. Do you feel solid on how you got there, or want to walk through it together?"
+
+    # ✅ simple challenge expansion
+    if session.get("engagement_mode") == "support":
+        learning = session.get("learning_signal", {})
+    
+        if (
+            state.teaching_state == "successful"
+            and learning.get("confidence") == "high"
+            and learning.get("reasoning_depth") == "explicit"
+        ):
+            subject = session.get("last_subject", "math")
+
+            if subject == "math":
+                response_text = (
+                    "Nice — you’ve got that down. "
+                    "Do you have more problems you want help with, "
+                    "or want a quick challenge that would make these even easier?"
+                )
 
     session["last_subject"] = state.subject
     session["last_subtopic"] = state.subtopic

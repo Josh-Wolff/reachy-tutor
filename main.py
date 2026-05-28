@@ -9,6 +9,8 @@ from fastapi import FastAPI
 from pydantic import BaseModel, Field
 from requests import session
 
+from embodied_learning import detect_embodied_mode, run_embodied_step
+
 try:
     from openai import OpenAI
 except ImportError:
@@ -42,7 +44,8 @@ profiles = {
     "default": {
         "grade_level": 1,
         "math_level": 1,
-        "english_level": 1
+        "english_level": 1,
+        "age_group": "early_learner"
     }
 }
 
@@ -704,6 +707,17 @@ def build_fallback_tutor_state(
 def build_fallback_response(state: ShortTermTutorState, profile: dict) -> str:
     subject_label = state.subtopic if state.subtopic else state.subject
 
+    # EARLY LEARNER OVERRIDE
+    if profile.get("age_group") == "early_learner":
+        if state.subject == "math":
+            return (
+                "Let’s use our hands! Hold up 3 fingers on one hand."
+            )
+        #Delete this later. It's interrupting the rest of the system logic.
+        return (
+            "Let’s try it together step by step! Can you show me what you're working on?"
+        )
+
     if state.interaction_mode == "learning":
         return (
             f"We can explore {subject_label} in a simple way. "
@@ -814,6 +828,50 @@ def call_mode_llm(
     else:
         system_prompt = TUTOR_SYSTEM_PROMPT
 
+    # --------------------------------
+    # Early learner prompt extension
+    # --------------------------------
+    enhanced_system_prompt = system_prompt
+
+    if profile.get("age_group") == "early_learner":
+        enhanced_system_prompt = """
+
+
+You are teaching a very young child (age ~4–5).
+
+ABSOLUTE RULES (must follow):
+- Do NOT ask abstract math questions like "What is 3 + 4?"
+- Do NOT rely on verbal reasoning alone
+- Do NOT repeat the same question when the learner says "I don't know"
+
+Instead:
+
+PRIMARY TEACHING STYLE:
+- Use physical interaction FIRST (fingers, hands, objects)
+- Guide the child through actions step-by-step
+- Use very short instructions (one step at a time)
+- Pause logically between steps (assume turn-taking)
+- Treat confusion as a signal to switch approach, not repeat
+
+BEHAVIOR PATTERN:
+- Start with a physical action
+- Confirm success quickly
+- Move to the next step
+- Only introduce abstraction AFTER physical understanding
+
+EXAMPLE STYLE:
+"Hold up 3 fingers on one hand."
+(wait)
+"Now hold up 4 on the other hand."
+(wait)
+"Can you count all the fingers?"
+
+Tone:
+- Warm, playful, encouraging
+- Very simple language
+
+""" + system_prompt
+
     user_payload = {
         "raw_text": raw_text,
         "profile": profile,
@@ -831,15 +889,15 @@ def call_mode_llm(
         temperature=0.2,
         response_format={"type": "json_object"},
         messages=[
-            {"role": "system", "content": system_prompt},
+            {"role": "system", "content": enhanced_system_prompt},
             {"role": "user", "content": json.dumps(user_payload)}
         ]
     )
 
     content = completion.choices[0].message.content
     data = json.loads(content)
-    
-    # Need to confirm LLM output structure is as expected before trusting it for state updates. 
+
+    # Need to confirm LLM output structure is as expected before trusting it for state updates.
     print("DEBUG raw llm json:", data)
     print("DEBUG llm problem statement:", data.get("problem_statement"))
 
@@ -863,17 +921,16 @@ def call_mode_llm(
     )
 
     state = sanitize_state(state)
+
     # Secondary LLM output check
     print("DEBUG parsed state.problem_statement:", state.problem_statement)
 
     response_text = clean_llm_text(data.get("response", ""))
     gesture = clean_llm_text(data.get("gesture", "neutral")) or "neutral"
 
-    
     # RESET MODE AFTER COMPLETION
     if state.completion_state in {"problem_solved", "session_closed"}:
         session["last_interaction_mode"] = "assistant"
-
 
     return state, response_text, gesture
 
@@ -947,6 +1004,9 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
 
     session = get_or_create_session(payload.user_id)
     profile = get_profile(payload.user_id)
+
+    # Hunting for profile selection error!!
+    print("DEBUG SOURCE PROFILE:", profile)
 
     session["turn_count"] += 1
 
@@ -1106,6 +1166,25 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
     # NORMAL FLOW (same user or allowed interrupt)
     # ----------------------------
 
+    #Early Learner override...NEEDS UPDATE/DELETE
+    if detect_embodied_mode(raw_text, profile):
+        response =  run_embodied_step(session, raw_text)
+
+        return AskResponse(
+            response=response,
+            mode="tutor",
+            intent="educator",
+            gesture="invite",
+            teaching_state="guiding_step",
+            route="deterministic_override",
+            short_term_state=ShortTermTutorState(interaction_mode="tutor"),
+            profile_snapshot=profile,
+            session_summary={
+                "turn_count": session["turn_count"],
+                "interaction_mode": "tutor"
+            }
+        )
+
     llm_error = None
     route = "llm"
 
@@ -1114,6 +1193,10 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
 
         if active_problem:
             raw_text = f"Current problem: {active_problem}\nUser input: {raw_text}"
+
+        print("DEBUG Profile:", profile)
+        print("DEBUG age_group:", profile.get("age_group"))
+        print("DEBUG raw_text:", raw_text) 
         
         state, response_text, gesture = call_mode_llm(
             raw_text=raw_text,

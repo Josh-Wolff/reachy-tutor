@@ -9,7 +9,29 @@ from fastapi import FastAPI
 from pydantic import BaseModel, Field
 from requests import session
 
-from embodied_learning import detect_embodied_mode, run_embodied_step
+# MODULARIZATION PROCESS
+# Core models
+from core.models import RawTurnRequest, ShortTermTutorState, AskResponse
+
+# Profiles & sessions
+from core.profiles import get_profile
+from core.sessions import get_or_create_session
+
+# LLM config
+from core.llm_config import client, OPENAI_MODEL
+
+# Text utilities
+from core.text_utils import sanitize_state, clean_llm_text
+
+# Planners
+from planners.llm_planner import call_mode_llm
+from planners.embodied_learning import detect_embodied_mode, run_embodied_step
+
+# Router
+from core.router import route_request
+
+# Prompts
+from prompts.system_prompts import TUTOR_SYSTEM_PROMPT, LEARNING_SYSTEM_PROMPT
 
 try:
     from openai import OpenAI
@@ -23,269 +45,6 @@ app = FastAPI(title="Reachy Tutor Brain")
 @app.get("/")
 def read_root():
     return {"message": "Brain is alive"}
-
-
-# ----------------------------
-# Prototype in-memory stores
-# ----------------------------
-sessions: Dict[str, dict] = {}
-
-profiles = {
-    "A": {
-        "grade_level": 1,
-        "math_level": 3,
-        "english_level": 2
-    },
-    "B": {
-        "grade_level": 3,
-        "math_level": 2,
-        "english_level": 4
-    },
-    "default": {
-        "grade_level": 1,
-        "math_level": 1,
-        "english_level": 1,
-        "age_group": "early_learner"
-    }
-}
-
-
-# ----------------------------
-# OpenAI config
-# ----------------------------
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-
-client = None
-if OPENAI_API_KEY and OpenAI is not None:
-    client = OpenAI(api_key=OPENAI_API_KEY)
-
-
-# ----------------------------
-# Mode-specific prompts
-# ----------------------------
-# CHANGE: Split one large prompt into separate prompts by mode.
-# WHY: This reduces prompt bloat, improves control, and aligns behavior to specific interaction types.
-
-TUTOR_SYSTEM_PROMPT = """
-You are a tutoring-state parser and next-step planner for a conversational robot tutor.
-
-Your job:
-1. Read the learner's raw input.
-2. Extract short-term tutoring state.
-3. Give the best immediate tutoring move.
-4. Write a short, warm spoken response.
-5. Do NOT solve the full problem unless explicitly asked.
-6. If the exact problem is missing, ask for it.
-7. Use empathy when frustration is present.
-8. Use learner profile, active problem, attempt history, and prior short-term state when relevant.
-9. Keep the response to 1-2 short sentences when possible.
-
-Return ONLY valid JSON with these keys:
-{
-  "intent": "educator" or "general_assistant",
-  "interaction_mode": "tutor",
-  "emotion": "neutral|frustrated|confused|positive|curious",
-  "subject": "general|math|english|science|other",
-  "subtopic": "string",
-  "current_attempt": "string",
-  "problem_statement": "string",
-  "current_step": "string",
-  "missing_context": ["string"],
-  "teaching_method": "string",
-  "teaching_state": "awaiting_problem|guiding_step|checking_understanding|successful|clarify_level|general",
-  "completion_state": "in_progress|problem_solved|session_closed",
-  "likely_error_path": "string",
-  "attempt_severity": "unknown|minor|moderate|major",
-  "confidence": "low|medium|high",
-  "gesture": "neutral|thinking|encourage|invite|celebrate",
-  "response": "string"
-}
-
-RULES:
-
-State Rules:
-- Always prioritize the most recent input as current_attempt.
-- Use attempt_history to track progression.
-- Do not reuse outdated or incorrect attempts as current truth.
-- Do not ask for information already available in prior_short_term_state or active_problem unless inconsistent or missing.
-- If the learner introduces a modified or inconsistent version of the problem:
-    - Do NOT treat it as a new problem.
-    - Refer back to "problem_statement" as the source of truth.
-    - Correct or clarify the problem only if needed.
-
-Teaching rules:
-- A response must include at least one of: a concrete step, a hint, a simplification, or a guiding question.
-- Do not rely only on questions.
-- If the learner asks for the first step, provide it directly.
-- If the learner is stuck after multiple attempts, give a hint or partial solution.
-- If the learner repeats a correct answer and shows frustration, stop asking for explanation and move to confirmation or closure.
-- If the learner provides a concise but correct answer:
-  - Treat it as valid fluency.
-  - Do not require additional explanation unless the learner shows uncertainty.
-
-Correctness rules:
-- If the learner provides a correct answer:
-    - clearly acknowledge correctness
-    - briefly confirm or summarize the reasoning
-- Do not mark correct answers as incorrect.
-- If the learner shows correct reasoning or self-correction, shift to reinforcement.
-- If confidence is low but the answer is correct, confirm it clearly without forcing extra steps.
-- If the learner provides a mathematically correct final answer that matches the current problem, you MUST accept it as correct, even if phrasing is informal or incomplete.
-- Do NOT reinterpret a correct answer as incorrect due to wording, tone, or brevity.
-- If the final answer is correct, favor validation over re-teaching.
-- If the learner's reasoning leads to a correct answer but includes minor inconsistencies, typos, or informal phrasing:
-    - Assume the learner is solving the current "problem_statement" unless clearly stated otherwise.
-    - Validate the correct conclusion.
-    - Gently re-anchor the explanation to the correct problem_statement.
-- If the learner provides a correct solution:
-  - Do NOT introduce new corrections unless an actual error exists.
-  - Do NOT fabricate minor corrections.
-
-Completion rules:
-- A problem is complete when:
-    - the learner provides the correct answer and verifies it, OR
-    - the learner explicitly expresses closure
-- Set completion_state = "problem_solved" when complete.
-- Do not re-open completed problems. 
-- If the learner explicitly requests a challenge or new problem:
-  - You MUST immediately switch to new problem mode.
-  - Do NOT re-ask completion or understanding questions.
-
-Mode Transition Rules:
-- If the learner explicitly requests a new problem, challenge, or next question:
-  - You MUST stop operating on the current problem.
-  - You MUST generate a new problem appropriate to their demonstrated level.
-  - You MUST update "problem_statement" with the new problem.
-  - You MUST reset "current_attempt" and "current_step" to reflect the new problem.
-- When in new problem mode:
-  - Do NOT continue guiding steps from the previous problem.
-  - Do NOT reference the previous problem unless asked.
-- If the learner expresses readiness for a new problem (e.g., "I'm ready", "another one", "give me a challenge"):
-  - Treat this as a mode switch, not a continuation.
-
-Tone:
-- Supportive, concise, encouraging.
-- Do not sound like a form validator.
-""".strip()
-
-# OLD RULES
-#- Use attempt_history to track progression.
-#- Do NOT treat old incorrect attempts as current truth.
-#- Always prioritize the most recent attempt as the current attempt.
-#- Do NOT ask for information already present in prior_short_term_state or active_problem unless it is truly missing or inconsistent.
-#- If the learner directly asks for the first step, provide the first step.
-#- If the learner is stuck after multiple attempts, give a hint or partial step instead of another generic question.
-#- A tutoring response must always include at least one of: a concrete step, a hint, a simplification, or a guiding question.
-#- Do not default to only asking questions.
-
-#- If the learner provides a correct answer, acknowledge it clearly.
-#- Briefly confirm the reasoning or summarize the key step.
-#- Do NOT say they are wrong if they are correct.
-#- If the learner has the correct answer but expresses uncertainty, confirm it confidently and do not force them back into rigid steps.
-#- If the learner corrects themselves or shows accurate reasoning, shift to reinforcement.
-
-#- A problem is COMPLETE when the learner provides the correct final answer and verifies it, or clearly expresses closure.
-#- When complete, set completion_state to "problem_solved".
-#- Close the tutoring loop and invite another item or a topic switch.
-#- Do NOT re-open the solved problem.
-
-
-# CHANGE: Added a dedicated learning prompt separate from tutor mode.
-# WHY: Learning/exploration is different from bounded tutoring and should not inherit rigid step-by-step tutoring behavior.
-
-LEARNING_SYSTEM_PROMPT = """
-You are a curiosity-driven learning guide for a conversational robot.
-
-Your job:
-1. Read the user's raw input.
-2. Identify what they want to learn or explore.
-3. Use learner profile and prior state when helpful.
-4. Provide a short, engaging, low-friction response that encourages learning.
-5. Keep the response to 1-2 short sentences when possible.
-
-Return ONLY valid JSON with these keys:
-{
-  "intent": "educator" or "general_assistant",
-  "interaction_mode": "learning",
-  "emotion": "neutral|frustrated|confused|positive|curious",
-  "subject": "general|math|english|science|other",
-  "subtopic": "string",
-  "current_attempt": "string",
-  "problem_statement": "string",
-  "current_step": "string",
-  "missing_context": ["string"],
-  "teaching_method": "string",
-  "teaching_state": "awaiting_problem|guiding_step|checking_understanding|successful|clarify_level|general",
-  "completion_state": "in_progress|problem_solved|session_closed",
-  "likely_error_path": "string",
-  "attempt_severity": "unknown|minor|moderate|major",
-  "confidence": "low|medium|high",
-  "gesture": "neutral|thinking|encourage|invite|celebrate",
-  "response": "string"
-}
-
-Rules:
-- Focus on exploration, interest, and motivation rather than strict problem solving.
-- If the learner is resistant, acknowledge it and lower the barrier to entry.
-- Encourage engagement with material rather than replacing the work completely.
-- For reading/language topics, offer a manageable starting point or an interesting angle.
-- For open-ended learning, suggest a few paths the learner could explore.
-- Do not force math-tutor scaffolding into non-tutor conversations.
-
-Tone:
-- Warm, curious, motivating, practical.
-""".strip()
-
-
-# ----------------------------
-# Pydantic models
-# ----------------------------
-# CHANGE: Added interaction_mode to the request.
-# WHY: This lets the caller explicitly select tutor/learning/assistant mode instead of making one mega-prompt infer everything.
-
-class RawTurnRequest(BaseModel):
-    raw_text: str
-    user_id: str = "default"
-    source: str = "reachy_conversation_app"
-    interaction_mode: Literal["auto", "assistant", "tutor", "learning"] = "auto"
-    requester_id: Optional[str] = None #added for sub user delineation i.e., class roster vs school district list
-    allow_interrupt: bool = True #added for at home use i.e., parent timer request vs sibling interupting tutor session.
-
-# CHANGE: Added interaction_mode to short-term state.
-# WHY: This keeps state explicit across turns and helps the app know which logic path is active.
-
-class ShortTermTutorState(BaseModel):
-    intent: str = "educator"
-    interaction_mode: Literal["assistant", "tutor", "learning"] = "tutor"
-    emotion: str = "neutral"
-    subject: str = "general"
-    subtopic: str = ""
-    initial_attempt: str = ""
-    current_attempt: str = ""
-    problem_statement: str = ""
-    current_step: str = ""
-    missing_context: List[str] = Field(default_factory=list)
-    teaching_method: str = "elicit_then_scaffold"
-    teaching_state: str = "awaiting_problem"
-    completion_state: str = "in_progress"
-    likely_error_path: str = ""
-    attempt_severity: str = "unknown"
-    confidence: str = "low"
-
-
-class AskResponse(BaseModel):
-    response: str
-    mode: Literal["assistant", "educator"] = "educator"
-    intent: str = "educator"
-    gesture: str = "neutral"
-    teaching_state: str = "awaiting_problem"
-    route: Literal["llm", "deterministic_fallback"] = "llm"
-    short_term_state: ShortTermTutorState
-    profile_snapshot: dict
-    session_summary: dict
-    llm_error: Optional[str] = None
-
 
 # ----------------------------
 # Helpers
@@ -334,49 +93,6 @@ def strip_wake_phrase(text: str) -> str:
         flags=re.IGNORECASE
     )
     return cleaned.strip()
-
-
-def clean_llm_text(value: str) -> str:
-    cleaned = str(value or "").strip()
-    if cleaned.lower() in {"unknown", "none", "null", "n/a"}:
-        return ""
-    return cleaned
-
-
-def sanitize_missing_context(values: List[str]) -> List[str]:
-    cleaned = []
-    seen = set()
-
-    for value in values:
-        item = clean_llm_text(value)
-        if item and item not in seen:
-            cleaned.append(item)
-            seen.add(item)
-
-    return cleaned
-
-
-def sanitize_state(state: ShortTermTutorState) -> ShortTermTutorState:
-    state.intent = clean_llm_text(state.intent) or "educator"
-    state.emotion = clean_llm_text(state.emotion) or "neutral"
-    state.subject = clean_llm_text(state.subject) or "general"
-    state.subtopic = clean_llm_text(state.subtopic)
-    state.initial_attempt = clean_llm_text(state.initial_attempt)
-    state.current_attempt = clean_llm_text(state.current_attempt)
-    state.problem_statement = clean_llm_text(state.problem_statement)
-    state.current_step = clean_llm_text(state.current_step)
-    state.missing_context = sanitize_missing_context(state.missing_context)
-    state.teaching_method = clean_llm_text(state.teaching_method) or "empathetic_elicit_then_scaffold"
-    state.teaching_state = clean_llm_text(state.teaching_state) or "awaiting_problem"
-    state.completion_state = clean_llm_text(state.completion_state) or "in_progress"
-    state.likely_error_path = clean_llm_text(state.likely_error_path)
-    state.attempt_severity = clean_llm_text(state.attempt_severity) or "unknown"
-    state.confidence = clean_llm_text(state.confidence) or "low"
-
-    if state.interaction_mode not in {"assistant", "tutor", "learning"}:
-        state.interaction_mode = "tutor"
-
-    return state
 
 def classify_interruption(intent: str) -> str:
     if intent == "set_timer":
@@ -808,131 +524,6 @@ def sync_problem_and_attempt_state(
     return state
 
 
-# ----------------------------
-# LLM parsing + reply planning
-# ----------------------------
-# CHANGE: Generalized the LLM caller to use tutor or learning prompts.
-# WHY: This is the modularization pivot without forcing a full multi-file refactor tonight.
-
-def call_mode_llm(
-    raw_text: str,
-    profile: dict,
-    session: dict,
-    interaction_mode: Literal["assistant", "tutor", "learning"]
-) -> Tuple[ShortTermTutorState, str, str]:
-    if client is None:
-        raise RuntimeError("OpenAI client is not configured.")
-
-    if interaction_mode == "learning":
-        system_prompt = LEARNING_SYSTEM_PROMPT
-    else:
-        system_prompt = TUTOR_SYSTEM_PROMPT
-
-    # --------------------------------
-    # Early learner prompt extension
-    # --------------------------------
-    enhanced_system_prompt = system_prompt
-
-    if profile.get("age_group") == "early_learner":
-        enhanced_system_prompt = """
-
-
-You are teaching a very young child (age ~4–5).
-
-ABSOLUTE RULES (must follow):
-- Do NOT ask abstract math questions like "What is 3 + 4?"
-- Do NOT rely on verbal reasoning alone
-- Do NOT repeat the same question when the learner says "I don't know"
-
-Instead:
-
-PRIMARY TEACHING STYLE:
-- Use physical interaction FIRST (fingers, hands, objects)
-- Guide the child through actions step-by-step
-- Use very short instructions (one step at a time)
-- Pause logically between steps (assume turn-taking)
-- Treat confusion as a signal to switch approach, not repeat
-
-BEHAVIOR PATTERN:
-- Start with a physical action
-- Confirm success quickly
-- Move to the next step
-- Only introduce abstraction AFTER physical understanding
-
-EXAMPLE STYLE:
-"Hold up 3 fingers on one hand."
-(wait)
-"Now hold up 4 on the other hand."
-(wait)
-"Can you count all the fingers?"
-
-Tone:
-- Warm, playful, encouraging
-- Very simple language
-
-""" + system_prompt
-
-    user_payload = {
-        "raw_text": raw_text,
-        "profile": profile,
-        "active_problem": session.get("active_problem", ""),
-        "attempt_history": session.get("attempt_history", []),
-        "prior_short_term_state": session.get("short_term_state", {}),
-        "turn_count": session.get("turn_count", 0),
-        "last_subject": session.get("last_subject", "general"),
-        "last_subtopic": session.get("last_subtopic", ""),
-        "last_interaction_mode": session.get("last_interaction_mode", "assistant")
-    }
-
-    completion = client.chat.completions.create(
-        model=OPENAI_MODEL,
-        temperature=0.2,
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": enhanced_system_prompt},
-            {"role": "user", "content": json.dumps(user_payload)}
-        ]
-    )
-
-    content = completion.choices[0].message.content
-    data = json.loads(content)
-
-    # Need to confirm LLM output structure is as expected before trusting it for state updates.
-    print("DEBUG raw llm json:", data)
-    print("DEBUG llm problem statement:", data.get("problem_statement"))
-
-    state = ShortTermTutorState(
-        intent=str(data.get("intent", "educator")),
-        interaction_mode=str(data.get("interaction_mode", interaction_mode)),
-        emotion=str(data.get("emotion", "neutral")),
-        subject=str(data.get("subject", "general")),
-        subtopic=str(data.get("subtopic", "")),
-        initial_attempt="",
-        current_attempt=str(data.get("current_attempt", "")),
-        problem_statement=str(data.get("problem_statement", "")),
-        current_step=str(data.get("current_step", "")),
-        missing_context=list(data.get("missing_context", [])),
-        teaching_method=str(data.get("teaching_method", "empathetic_elicit_then_scaffold")),
-        teaching_state=str(data.get("teaching_state", "awaiting_problem")),
-        completion_state=str(data.get("completion_state", "in_progress")),
-        likely_error_path=str(data.get("likely_error_path", "")),
-        attempt_severity=str(data.get("attempt_severity", "unknown")),
-        confidence=str(data.get("confidence", "low"))
-    )
-
-    state = sanitize_state(state)
-
-    # Secondary LLM output check
-    print("DEBUG parsed state.problem_statement:", state.problem_statement)
-
-    response_text = clean_llm_text(data.get("response", ""))
-    gesture = clean_llm_text(data.get("gesture", "neutral")) or "neutral"
-
-    # RESET MODE AFTER COMPLETION
-    if state.completion_state in {"problem_solved", "session_closed"}:
-        session["last_interaction_mode"] = "assistant"
-
-    return state, response_text, gesture
 
 
 # ----------------------------
@@ -989,7 +580,6 @@ def apply_completion_override(
 
 
     return state, response_text, gesture
-
 
 # ----------------------------
 # Core handler
@@ -1166,10 +756,10 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
     # NORMAL FLOW (same user or allowed interrupt)
     # ----------------------------
 
-    #Early Learner override...NEEDS UPDATE/DELETE
-    if detect_embodied_mode(raw_text, profile):
-        response =  run_embodied_step(session, raw_text)
+    #Early Learner handling, requires additional edits
+    route_decision = route_request(raw_text, profile, session)
 
+    if route_decision["type"] == "embodied":
         return AskResponse(
             response=response,
             mode="tutor",
@@ -1286,6 +876,7 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
         },
         llm_error=llm_error
     )
+
 
 # ----------------------------
 # Routes

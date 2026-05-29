@@ -31,7 +31,7 @@ class ShortTermTutorState(BaseModel):
 
 
 class AskResponse(BaseModel):
-    response: str
+    response: str = ""
     mode: Literal["assistant", "educator"] = "educator"
     intent: str = "educator"
     gesture: str = "neutral"

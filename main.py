@@ -4,10 +4,10 @@ import json
 import os
 import re
 from typing import Dict, List, Literal, Optional, Tuple
+from urllib import response
 
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
-from requests import session
 
 # MODULARIZATION PROCESS
 # Core models
@@ -55,35 +55,6 @@ def to_dict(model) -> dict:
         return model.model_dump()
     return model.dict()
 
-
-def get_profile(user_id: str) -> dict:
-    return profiles.get(user_id, profiles["default"])
-
-
-# CHANGE: Added last_interaction_mode in session.
-# WHY: This keeps mode continuity across turns unless the user explicitly switches modes.
-
-def get_or_create_session(user_id: str) -> dict:
-    if user_id not in sessions:
-        sessions[user_id] = {
-            "turn_count": 0,
-            "last_subject": "general",
-            "last_subtopic": "",
-            "active_problem": "",
-            "attempt_history": [],
-            "short_term_state": {},
-            "last_interaction_mode": "assistant",
-            "active_user_id": user_id,
-            "pending_requests": [],
-            "session_status": "idle",
-            # adding mode for future switching logic, default to tutor for now since that's the main focus and prevents accidental mode drops in learning explorations
-            "engagement_mode": "support" # default, with future "growth" mode to challenge.
-
-        }
-
-    return sessions[user_id]
-
-
 def strip_wake_phrase(text: str) -> str:
     cleaned = text.strip()
     cleaned = re.sub(
@@ -117,7 +88,7 @@ def should_defer_request(
     if requester_id == active_user_id:
         return False
 
-    if mode != "tutor":
+    if mode != "educator":
         return False
 
     if session_status != "active":
@@ -229,15 +200,15 @@ def determine_interaction_mode(
 
 def build_general_response(intent: str, user_id: str) -> AskResponse:
     if intent == "play_music":
-        response = "That sounds like a music request."
+        response_text = "That sounds like a music request."
     elif intent == "set_timer":
-        response = "That sounds like a timer request."
+        response_text = "That sounds like a timer request."
     elif intent == "get_weather":
-        response = "That sounds like a weather request."
+        response_text = "That sounds like a weather request."
     elif intent == "unit_conversion":
-        response = "That sounds like a conversion request."
+        response_text = "That sounds like a conversion request."
     else:
-        response = "How can I help?"
+        response_text = "How can I help?"
 
     state = ShortTermTutorState(
         intent=intent,
@@ -263,7 +234,7 @@ def build_general_response(intent: str, user_id: str) -> AskResponse:
     session["last_interaction_mode"] = "assistant"
 
     return AskResponse(
-        response=response,
+        response=response_text,
         mode="assistant",
         intent=intent,
         gesture="neutral",
@@ -587,15 +558,14 @@ def apply_completion_override(
 
 def handle_turn(payload: RawTurnRequest) -> AskResponse:
     raw_text = strip_wake_phrase(payload.raw_text)
-    requester_id = payload.requester_id
-    
-    if not requester_id:
-        requester_id = session.get("active_user_id") or payload.user_id
 
     session = get_or_create_session(payload.user_id)
     profile = get_profile(payload.user_id)
 
-    # Hunting for profile selection error!!
+    requester_id = payload.requester_id
+    if not requester_id:
+        requester_id = session.get("active_user_id") or payload.user_id
+
     print("DEBUG SOURCE PROFILE:", profile)
 
     session["turn_count"] += 1
@@ -633,7 +603,7 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
         # Defer music-type requests if tutoring is active
         print("DEBUG defer check:", session_mode, session_status, interruption_type)
         if (
-            session_mode == "tutor"
+            session_mode == "educator"
             and session_status in {"active", "awaiting_confirmation"}
             and interruption_type == "deferred"
         ):
@@ -642,7 +612,7 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
                 "intent": general_intent,
                 "raw_text": raw_text
             })
-            session["last_response"] = response_text
+            session["last_response"] = "I hear you — I’ll help with that right after we finish this step."
             return AskResponse(
                 response="I hear you — I’ll help with that right after we finish this step.",
                 mode="assistant",
@@ -660,11 +630,11 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
 
         # Immediate actions (timer, etc.)
         if general_intent:
-            response = build_general_response(general_intent, payload.user_id)
+            response_text = build_general_response(general_intent, payload.user_id)
 
             # Return focus back to tutor immediately
             if session_mode == "tutor" and active_user:
-                response.response += f" Now back to you — let’s keep going."
+                response.response += " Now back to you — let’s keep going."
 
             return response
 
@@ -758,25 +728,35 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
 
     #Early Learner handling, requires additional edits
     route_decision = route_request(raw_text, profile, session)
+    llm_error = None
+    route = "llm"
+    response_text = ""
+    gesture = "neutral"
+    state = None
 
     if route_decision["type"] == "embodied":
         return AskResponse(
-            response=response,
-            mode="tutor",
-            intent="educator",
-            gesture="invite",
-            teaching_state="guiding_step",
+            response=route_decision["response"] or "Let's try that together!",
+            mode="assistant" if route_decision["interaction_mode"] == "assistant" else "educator",
+            intent=route_decision["intent"],
+            gesture=route_decision["gesture"],
+            teaching_state=route_decision["teaching_state"],
             route="deterministic_override",
-            short_term_state=ShortTermTutorState(interaction_mode="tutor"),
+            short_term_state=ShortTermTutorState(
+                interaction_mode=route_decision["interaction_mode"],
+                subject=route_decision["subject"],
+                subtopic=route_decision["subtopic"],
+                problem_statement=session.get("active_problem",raw_text)
+            ),
             profile_snapshot=profile,
             session_summary={
                 "turn_count": session["turn_count"],
-                "interaction_mode": "tutor"
-            }
+                "interaction_mode": route_decision["interaction_mode"]
+            },
+            llm_error=None
         )
-
-    llm_error = None
-    route = "llm"
+    
+    print("DEBUG response_text at return:", response_text)
 
     try:
         active_problem = session.get("active_problem")
@@ -860,13 +840,13 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
     session["last_interaction_mode"] = state.interaction_mode
 
     return AskResponse(
-        response=response_text,
+        response=response_text or "I'm here - let's try that again together.",
         mode="assistant" if state.interaction_mode == "assistant" else "educator",
-        intent=state.intent,
+        intent=state.intent if state else "educator",
         gesture=gesture,
-        teaching_state=state.teaching_state,
+        teaching_state=state.teaching_state if state else "general",
         route=route,
-        short_term_state=state,
+        short_term_state=state if state else ShortTermTutorState(interaction_mode="assistant"),
         profile_snapshot=profile,
         session_summary={
             "turn_count": session["turn_count"],
@@ -876,7 +856,7 @@ def handle_turn(payload: RawTurnRequest) -> AskResponse:
         },
         llm_error=llm_error
     )
-
+    
 
 # ----------------------------
 # Routes
@@ -900,4 +880,5 @@ def ask_get(
         source=source,
         interaction_mode=interaction_mode
     )
+
     return handle_turn(payload)
